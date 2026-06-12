@@ -69,16 +69,20 @@ def _gaussian_convolve_poly(coeffs: Array, lsf_fwhm: ArrayLike) -> Array:
 
     # Even Gaussian moments M[j] = (2j-1)!! * sigma^{2j}.
     # M[0] = 1; M[j] = M[j-1] * (2j-1) * sigma^2 for j >= 1.
+    # The carry is initialised with sigma2's shape so a per-point
+    # (wavelength-dependent) LSF vector is supported: the scan carry type
+    # must match between input and output.
     if max_half > 1:
+        init = jnp.ones_like(sigma2)
 
         def _moment_step(carry, j):
             cur = carry * (2 * j - 1) * sigma2
             return cur, cur
 
-        _, rest = jax.lax.scan(_moment_step, 1.0, jnp.arange(1, max_half))
-        moments = jnp.concatenate([jnp.array([1.0]), rest])
+        _, rest = jax.lax.scan(_moment_step, init, jnp.arange(1, max_half))
+        moments = jnp.concatenate([init[None], rest], axis=0)
     else:
-        moments = jnp.ones(1)
+        moments = jnp.ones((1,) + jnp.shape(sigma2))
 
     # Binomial coefficients C(k, 2j): pure NumPy — depends only on n (static).
     binom_np = np.zeros((n + 1, max_half))
@@ -99,7 +103,9 @@ def _gaussian_convolve_poly(coeffs: Array, lsf_fwhm: ArrayLike) -> Array:
         for j in range(min(k // 2, max_half - 1) + 1):
             a_np[i + 2 * j, i, j] = binom_np[k, j]
 
-    return jnp.einsum('oij,j,i->o', jnp.asarray(a_np), moments, coeffs)
+    # moments may have trailing point axes (per-point lsf); output then has
+    # shape (n+1, *points) — one coefficient set per point.
+    return jnp.einsum('oij,j...,i->o...', jnp.asarray(a_np), moments, coeffs)
 
 
 def _polyint_at(coeffs: Array, x: ArrayLike) -> Array:
@@ -836,7 +842,15 @@ class Chebyshev(ContinuumForm):
         mono = (self._cheb2mono @ cheb_coeffs)[::-1]  # ascending → descending
         lsf_fwhm_scaled = jnp.asarray(lsf_fwhm) / scale_factor
         convolved = _gaussian_convolve_poly(mono, lsf_fwhm_scaled)
-        shape = jnp.polyval(convolved, x)
+        if convolved.ndim == 1:
+            shape = jnp.polyval(convolved, x)
+        else:
+            # per-point coefficients from a wavelength-dependent lsf:
+            # evaluate each point's polynomial at its own x via horner
+            xb = jnp.asarray(x)
+            shape = convolved[0]
+            for k in range(1, convolved.shape[0]):
+                shape = shape * xb + convolved[k]
         shape_nw = chebval(x_nw, cheb_coeffs)
         return params['scale'] * shape / shape_nw
 
@@ -863,8 +877,18 @@ class Chebyshev(ContinuumForm):
         mono = (self._cheb2mono @ cheb_coeffs)[::-1]
         lsf_fwhm_scaled = jnp.asarray(lsf_fwhm) / scale_factor
         convolved = _gaussian_convolve_poly(mono, lsf_fwhm_scaled)
-        # Antiderivative in normalised coord; rescale to λ by dλ/du = scale_factor.
-        shape_anti = _polyint_at(convolved, x) * scale_factor
+        if convolved.ndim > 1:
+            # per-point coefficients (wavelength-dependent lsf at the edges):
+            # antiderivative per point via horner on the integrated poly
+            nn = convolved.shape[0] - 1
+            xb = jnp.asarray(x)
+            anti = convolved[0] / (nn + 1)
+            for k in range(1, convolved.shape[0]):
+                anti = anti * xb + convolved[k] / (nn + 1 - k)
+            shape_anti = anti * xb * scale_factor
+        else:
+            # Antiderivative in normalised coord; rescale to λ by dλ/du = scale_factor.
+            shape_anti = _polyint_at(convolved, x) * scale_factor
         shape_nw = chebval(x_nw, cheb_coeffs)
         return params['scale'] * shape_anti / shape_nw
 
