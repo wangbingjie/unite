@@ -326,7 +326,10 @@ def unite_model(args: ModelArgs) -> None:
 
             # Evaluate intrinsic model (lsf_fwhm=0) on fine grid.
             # _combine_fwhm(0, fwhm) = fwhm, so intrinsic profiles are used.
-            zero_lsf = jnp.zeros_like(centers)
+            # negligible stand-in lsf instead of exact zero: the laplace and
+            # cauchy kernels divide by an lsf-derived sigma and return nan at
+            # zero (same rationale as the tau peak-conversion stand-in above).
+            zero_lsf = jnp.full_like(centers, 1e-10)
 
             def _conv_eval(
                 wav,
