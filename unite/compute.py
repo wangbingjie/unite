@@ -265,7 +265,9 @@ def evaluate_model(
                 x_flat = x_fine.T.ravel()  # (n_pixels * n_super,) in wavelength order
 
                 # Intrinsic profiles (lsf_fwhm=0) on fine grid.
-                zero_lsf = jnp.zeros_like(centers)
+                # negligible stand-in lsf instead of exact zero: the laplace
+                # and cauchy kernels return nan at zero (same fix as model.py)
+                zero_lsf = jnp.full_like(centers, 1e-10)
                 phi_fine = _efn(x_flat, centers, zero_lsf, p0, p1, p2, _pc)
 
                 # LSF sigma at each fine-grid point.
