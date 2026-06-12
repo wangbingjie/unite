@@ -661,9 +661,29 @@ def _compute_rew_columns(
                     val = val * _cont_nw_conv[k] * (1.0 + z_sys)
                 cont_p[pn] = val
             form = _cont_forms[k]
-            total = total + np.asarray(
-                form.evaluate(obs_wl, obs_center, cont_p, obs_low, obs_high)
-            )
+            try:
+                vals = np.asarray(
+                    form.evaluate(obs_wl, obs_center, cont_p, obs_low, obs_high)
+                )
+            except (ValueError, TypeError):
+                # Forms whose evaluate builds fixed-shape parameter arrays
+                # (e.g. Chebyshev: jnp.array([1.0, c1, ...])) cannot broadcast
+                # per-sample parameter vectors.  Evaluate per sample via vmap:
+                # inside the vmap each parameter is a scalar tracer, which
+                # every form supports.
+                import jax
+                import jax.numpy as jnp
+
+                def _eval_one(wl, p, _form=form, _c=obs_center, _lo=obs_low, _hi=obs_high):
+                    return _form.evaluate(wl, _c, p, _lo, _hi)
+
+                vals = np.asarray(
+                    jax.vmap(_eval_one)(
+                        jnp.asarray(obs_wl),
+                        {pn: jnp.asarray(pv) for pn, pv in cont_p.items()},
+                    )
+                ).reshape(n_samples)  # evaluate returns shape (1,) per sample
+            total = total + vals
         return total
 
     for j in range(n_lines):
