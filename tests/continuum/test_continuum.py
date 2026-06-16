@@ -13,6 +13,8 @@ from unite.continuum import (
     ContinuumConfiguration,
     ContinuumRegion,
     ContShape,
+    DLAPowerLaw,
+    Legendre,
     Linear,
     ModifiedBlackbody,
     NormWavelength,
@@ -1169,6 +1171,124 @@ class TestBernstein:
         assert b2.degree == 3
 
 
+class TestLegendre:
+    def test_param_names_order0(self):
+        assert Legendre(order=0).param_names() == ('scale',)
+
+    def test_param_names_order2(self):
+        assert Legendre(order=2).param_names() == ('scale', 'p1', 'p2')
+
+    def test_no_norm_wav(self):
+        assert 'norm_wav' not in Legendre(order=2).param_names()
+
+    def test_negative_order_raises(self):
+        with pytest.raises(ValueError, match='>= 0'):
+            Legendre(order=-1)
+
+    def test_evaluate_shape(self):
+        f = Legendre(order=2)
+        params = {'scale': jnp.array(1.0), 'p1': jnp.array(0.0), 'p2': jnp.array(0.0)}
+        result = f.evaluate(_WL, _CENTER, params, _OBS_LOW, _OBS_HIGH)
+        assert result.shape == _WL.shape
+
+    def test_flat_when_shape_params_zero(self):
+        """With p1=p2=0, the continuum should be flat at scale."""
+        f = Legendre(order=2)
+        params = {'scale': jnp.array(3.0), 'p1': jnp.array(0.0), 'p2': jnp.array(0.0)}
+        result = f.evaluate(_WL, _CENTER, params, _OBS_LOW, _OBS_HIGH)
+        assert jnp.allclose(result, 3.0, atol=1e-5)
+
+    def test_scale_is_mean_level(self):
+        """scale is the mean continuum level: integral over [-1,1] / 2 = scale."""
+
+        f = Legendre(order=2)
+        params = {'scale': jnp.array(2.0), 'p1': jnp.array(0.5), 'p2': jnp.array(0.3)}
+        # Integrate numerically over the full region.
+        wl = jnp.linspace(_OBS_LOW, _OBS_HIGH, 10000)
+        vals = f.evaluate(wl, _CENTER, params, _OBS_LOW, _OBS_HIGH)
+        mean = float(jnp.mean(vals))
+        assert mean == pytest.approx(2.0, rel=1e-3)
+
+    def test_shape_params_zero_mean(self):
+        """p1 and p2 individually contribute zero to the mean (orthogonality)."""
+        f2 = Legendre(order=2)
+        for pname, pval in [('p1', 1.0), ('p2', 1.0)]:
+            params_base = {
+                'scale': jnp.array(0.0),
+                'p1': jnp.array(0.0),
+                'p2': jnp.array(0.0),
+            }
+            params_base[pname] = jnp.array(pval)
+            wl = jnp.linspace(_OBS_LOW, _OBS_HIGH, 10000)
+            vals = f2.evaluate(wl, _CENTER, params_base, _OBS_LOW, _OBS_HIGH)
+            assert float(jnp.mean(vals)) == pytest.approx(0.0, abs=1e-3)
+
+    def test_negative_scale_allowed(self):
+        f = Legendre(order=2)
+        params = {'scale': jnp.array(-1.0), 'p1': jnp.array(0.0), 'p2': jnp.array(0.0)}
+        result = f.evaluate(_WL, _CENTER, params, _OBS_LOW, _OBS_HIGH)
+        assert jnp.all(result < 0)
+
+    def test_integrate_consistent_with_evaluate(self):
+        """integrate() pixel averages should match a fine numerical integral of evaluate()."""
+        f = Legendre(order=2)
+        params = {'scale': jnp.array(1.5), 'p1': jnp.array(0.2), 'p2': jnp.array(-0.1)}
+        edges = jnp.linspace(_OBS_LOW, _OBS_HIGH, 21)
+        anti = f.integrate(edges, _CENTER, params, _OBS_LOW, _OBS_HIGH)
+        pixel_avg = jnp.diff(anti) / jnp.diff(edges)
+        # Numerical reference: 1000-point Riemann sum per pixel.
+        numerical = jnp.array(
+            [
+                float(
+                    jnp.mean(
+                        f.evaluate(
+                            jnp.linspace(edges[i], edges[i + 1], 1000),
+                            _CENTER,
+                            params,
+                            _OBS_LOW,
+                            _OBS_HIGH,
+                        )
+                    )
+                )
+                for i in range(len(edges) - 1)
+            ]
+        )
+        assert jnp.allclose(pixel_avg, numerical, rtol=1e-4)
+
+    def test_all_param_units_are_flux(self):
+        """All Legendre parameters share the same flux unit."""
+        f = Legendre(order=2)
+        pu = f.param_units(_FLUX_UNIT, _WL_UNIT)
+        for name in f.param_names():
+            apply_cs, unit = pu[name]
+            assert apply_cs is True
+            assert unit == _FLUX_UNIT
+
+    def test_default_priors_keys(self):
+        priors = Legendre(order=3).default_priors(region_center=1.5)
+        assert 'scale' in priors
+        assert 'p1' in priors
+        assert 'p2' in priors
+        assert 'p3' in priors
+        assert 'norm_wav' not in priors
+
+    def test_roundtrip(self):
+        f2 = form_from_dict(Legendre(order=3).to_dict())
+        assert isinstance(f2, Legendre)
+        assert f2.order == 3
+
+    def test_repr(self):
+        r = repr(Legendre(order=2))
+        assert 'Legendre' in r
+        assert '2' in r
+
+
+class TestLegendreValidation:
+    def test_negative_order_raises(self):
+        with pytest.raises(ValueError, match='>= 0'):
+            Legendre(order=-1)
+
+
 # ---------------------------------------------------------------------------
 # get_form string registry
 # ---------------------------------------------------------------------------
@@ -1302,6 +1422,7 @@ _NONLINEAR_FORMS = [
     Chebyshev(2, 0.1),
     BSpline([1.0] * u.um, degree=3),
     Bernstein(degree=3),
+    Legendre(order=2),
 ]
 
 
@@ -1330,6 +1451,7 @@ class TestParamUnits:
             Chebyshev(2, 0.1),
             BSpline([1.0] * u.um, degree=3),
             Bernstein(degree=3),
+            Legendre(order=2),
             Blackbody(),
             ModifiedBlackbody(),
             AttenuatedBlackbody(),
@@ -1410,6 +1532,7 @@ class TestFormHash:
             AttenuatedBlackbody(),
             BSpline([1] * u.um, degree=3),
             Bernstein(degree=3),
+            Legendre(order=2),
         ],
     )
     def test_hashable(self, form):
@@ -1637,6 +1760,160 @@ class TestModifiedBlackbodyDefaultPriors:
         assert 'norm_wav' in priors
         # norm_wav should be fixed at region_center
         assert isinstance(priors['norm_wav'], Fixed)
+
+
+# ---------------------------------------------------------------------------
+# DLAPowerLaw
+# ---------------------------------------------------------------------------
+
+_DLA_WL = jnp.linspace(0.09, 0.16, 200)  # um, covers rest 900-1600 AA at z_sys=0
+_DLA_LOW, _DLA_HIGH = 0.09, 0.16  # um
+
+
+def _make_dla():
+    """Return a prepared DLAPowerLaw and a minimal params dict."""
+    f = DLAPowerLaw()
+    f._prepare(low=_DLA_LOW * u.um, high=_DLA_HIGH * u.um)
+    params = {
+        'scale': 1.0,
+        'beta': -2.0,
+        'norm_wav': 0.13,
+        'log_NHI': 21.0,
+        'b': 30.0,
+        'redshift': 0.0,
+    }
+    return f, params
+
+
+class TestDLAPowerLaw:
+    def test_param_names(self):
+        assert DLAPowerLaw().param_names() == (
+            'scale',
+            'beta',
+            'norm_wav',
+            'log_NHI',
+            'b',
+            'redshift',
+        )
+
+    def test_default_priors_keys(self):
+        priors = DLAPowerLaw().default_priors(region_center=0.12)
+        assert set(priors) == {'scale', 'beta', 'norm_wav', 'log_NHI', 'b', 'redshift'}
+
+    def test_default_priors_types(self):
+        priors = DLAPowerLaw().default_priors(region_center=0.12)
+        assert isinstance(priors['norm_wav'], Fixed)
+        assert isinstance(priors['scale'], Uniform)
+        assert isinstance(priors['log_NHI'], Uniform)
+
+    def test_evaluate_returns_correct_shape(self):
+        f, params = _make_dla()
+        out = f.evaluate(_DLA_WL, 0.12, params, _DLA_LOW, _DLA_HIGH, z_sys=0.0)
+        assert out.shape == _DLA_WL.shape
+
+    def test_zero_flux_blueward_lya(self):
+        # At z_sys=0, wavelengths below 0.121567 um are blueward of Lya rest-frame.
+        f, params = _make_dla()
+        wl_blue = jnp.array([0.09, 0.10, 0.11])
+        out = f.evaluate(wl_blue, 0.10, params, _DLA_LOW, _DLA_HIGH, z_sys=0.0)
+        assert jnp.all(out == 0.0)
+
+    def test_nonzero_flux_redward_lya(self):
+        # At z_sys=0, wavelengths above 0.121567 um are redward of Lya.
+        f, params = _make_dla()
+        wl_red = jnp.array([0.13, 0.14, 0.15])
+        out = f.evaluate(wl_red, 0.14, params, _DLA_LOW, _DLA_HIGH, z_sys=0.0)
+        assert jnp.all(out > 0.0)
+
+    def test_high_nhi_suppresses_flux_near_lya(self):
+        f, params_hi = _make_dla()
+        params_lo = {**params_hi, 'log_NHI': 17.0}
+        wl_near = jnp.array([0.125, 0.130])
+        out_hi = f.evaluate(wl_near, 0.13, params_hi, _DLA_LOW, _DLA_HIGH, z_sys=0.0)
+        out_lo = f.evaluate(wl_near, 0.13, params_lo, _DLA_LOW, _DLA_HIGH, z_sys=0.0)
+        assert jnp.all(out_hi < out_lo)
+
+    def test_far_redward_recovers_power_law(self):
+        # Far from Lya, tau_DLA -> 0 so transmission -> 1 and flux matches the power law.
+        f = DLAPowerLaw()
+        f._prepare(low=0.9 * u.um, high=1.1 * u.um)
+        params = {
+            'scale': 1.0,
+            'beta': -2.0,
+            'norm_wav': 1.0,
+            'log_NHI': 20.0,
+            'b': 30.0,
+            'redshift': 0.0,
+        }
+        out = f.evaluate(jnp.array([1.0]), 1.0, params, 0.9, 1.1, z_sys=0.0)
+        # At norm_wav the power law evaluates to scale=1.0
+        assert float(out[0]) == pytest.approx(1.0, rel=1e-4)
+
+    def test_redshift_offset_shifts_feature(self):
+        # A positive redshift offset shifts lambda_rest down, moving the break to longer obs wavelengths.
+        f, params_base = _make_dla()
+        wl = jnp.linspace(0.121, 0.14, 50)
+        out_z0 = f.evaluate(
+            wl, 0.13, {**params_base, 'redshift': 0.0}, _DLA_LOW, _DLA_HIGH, z_sys=0.0
+        )
+        out_zp = f.evaluate(
+            wl, 0.13, {**params_base, 'redshift': 0.05}, _DLA_LOW, _DLA_HIGH, z_sys=0.0
+        )
+        assert not jnp.allclose(out_z0, out_zp)
+
+    def test_prepare_sets_angstrom_factor_from_um(self):
+        f = DLAPowerLaw()
+        f._prepare(low=1.0 * u.um, high=2.0 * u.um)
+        assert f._angstrom_factor == pytest.approx(1e4, rel=1e-6)
+
+    def test_prepare_sets_angstrom_factor_from_aa(self):
+        f = DLAPowerLaw()
+        f._prepare(low=1000.0 * u.AA, high=2000.0 * u.AA)
+        assert f._angstrom_factor == pytest.approx(1.0, rel=1e-6)
+
+    def test_to_dict(self):
+        assert DLAPowerLaw().to_dict() == {'type': 'DLAPowerLaw'}
+
+    def test_from_dict_round_trip(self):
+        f = form_from_dict({'type': 'DLAPowerLaw'})
+        assert isinstance(f, DLAPowerLaw)
+
+    def test_repr(self):
+        assert repr(DLAPowerLaw()) == 'DLAPowerLaw()'
+
+    def test_eq(self):
+        assert DLAPowerLaw() == DLAPowerLaw()
+
+    def test_param_units(self):
+        pu = DLAPowerLaw().param_units(u.Unit('erg s-1 cm-2 AA-1'), u.um)
+        assert set(pu) == {'scale', 'beta', 'norm_wav', 'log_NHI', 'b', 'redshift'}
+        assert pu['log_NHI'] == (False, None)
+        assert pu['redshift'] == (False, None)
+
+    def test_contshape_token_in_redshift_slot_accepted(self):
+        tok = ContShape('dla_z', prior=Uniform(-0.05, 0.05))
+        ContinuumRegion(
+            0.10 * u.um, 0.16 * u.um, DLAPowerLaw(), params={'redshift': tok}
+        )
+
+    def test_redshift_token_in_redshift_slot_accepted(self):
+        from unite.line.config import Redshift
+
+        tok = Redshift('galaxy', prior=Uniform(-0.05, 0.05))
+        tok.name = 'z_galaxy'  # simulate prior line-config registration
+        ContinuumRegion(
+            0.10 * u.um, 0.16 * u.um, DLAPowerLaw(), params={'redshift': tok}
+        )
+
+    def test_in_continuum_configuration(self):
+        cc = ContinuumConfiguration(
+            [ContinuumRegion(0.10 * u.um, 0.16 * u.um, DLAPowerLaw())]
+        )
+        assert len(cc.resolved_params[0]) == 6
+
+    def test_get_form_by_name(self):
+        f = get_form('DLAPowerLaw')
+        assert isinstance(f, DLAPowerLaw)
 
 
 # ---------------------------------------------------------------------------
